@@ -526,9 +526,15 @@ function updateAyahLimits() {
     checkWarn();
 }
 
+// Mobile detection
+const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || window.innerWidth < 768;
+
 function checkWarn() {
     const cnt = (parseInt($('ayahEnd').value, 10) || 1) - (parseInt($('ayahStart').value, 10) || 1) + 1;
-    if (cnt > 30) {
+    if (isMobile && cnt > 5) {
+        $('ayahWarning').style.display = 'flex';
+        $('ayahWarningText').textContent = `📱 تنبيه: ${cnt} آية على الهاتف — سيتم تقليل الجودة تلقائياً لمنع التوقف.`;
+    } else if (cnt > 30) {
         $('ayahWarning').style.display = 'flex';
         $('ayahWarningText').textContent = `تحذير: ${cnt} آية — قد يستغرق وقتاً طويلاً.`;
     }
@@ -881,7 +887,7 @@ function showOk(blob) {
     $('successBox').style.display = 'flex'; $('errorBox').style.display = 'none';
 }
 function setGen(v) { isGenerating = v; $('generateBtn').disabled = v; v ? $('generateBtn').classList.add('loading') : $('generateBtn').classList.remove('loading'); }
-function yieldUI() { return new Promise(r => setTimeout(r, 0)); }
+function yieldUI() { return new Promise(r => setTimeout(r, isMobile ? 16 : 0)); }
 
 /* ── MAIN GENERATE ── */
 async function handleGenerate() {
@@ -891,7 +897,17 @@ async function handleGenerate() {
     $('previewPlaceholder').style.display = 'none';
 
     const surah = parseInt($('surahSelect').value, 10), start = parseInt($('ayahStart').value, 10), end = parseInt($('ayahEnd').value, 10);
-    const recIdx = parseInt($('reciterSelect').value, 10), q = $('qualitySelect').value, prof = QUALITY[q];
+    const recIdx = parseInt($('reciterSelect').value, 10);
+    let q = $('qualitySelect').value;
+
+    // AUTO-DOWNGRADE on mobile: force 360p for stability
+    if (isMobile && (q === 'fullhd' || q === 'uhd' || q === 'high')) {
+        q = 'medium';
+        updProg(0, '📱 تم تقليل الجودة تلقائياً لأداء أفضل على الهاتف');
+        await yieldUI();
+    }
+    const prof = QUALITY[q];
+
     // Add +1 verse ONLY if starting from verse 1 (to compensate for Basmala)
     const maxAyah = SURAH_AYAH_COUNTS[surah - 1];
     const realEnd = start === 1 ? Math.min(end + 1, maxAyah) : end;
@@ -931,11 +947,11 @@ async function handleGenerate() {
         }
         if (cancelled) throw '__CANCEL__';
 
-        // Phase 2: images — fetch unique images in PARALLEL, varied queries from user's category
+        // Phase 2: images — fewer on mobile to save memory
         updProg(20, 'تحميل الصور...');
-        usedImageIds.clear(); // Reset dedup for this generation
+        usedImageIds.clear();
         const totalScenes = ayahs.length;
-        const uniqueCount = Math.min(totalScenes, 6);
+        const uniqueCount = Math.min(totalScenes, isMobile ? 3 : 6);
         const categoryQueries = getSelectedBgQueries();
         const uniqueImgs = await Promise.all(
             Array.from({ length: uniqueCount }, (_, i) => {
@@ -964,6 +980,8 @@ async function handleGenerate() {
 
         const blob = await renderAndEncode(ayahs, imgs, prof);
         try { if (liveAudioSrc) liveAudioSrc.stop(); } catch (e) { }
+        // Free raw audio buffers to release memory
+        for (const a of ayahs) { a.raw = null; a.buf = null; }
         if (cancelled) throw '__CANCEL__';
         hideProg(); showOk(blob);
     } catch (e) {
@@ -1037,13 +1055,17 @@ async function encodeWebCodecs(rCtx, pCtx, w, h, fps, fs, ayahs, imgs, merged, s
     }
 
     const t0 = performance.now();
+    const yieldEvery = isMobile ? 4 : 12;  // Yield more on mobile to prevent overheating
+    const previewEvery = isMobile ? 16 : 8; // Less preview updates on mobile
     for (let f = 0; f < totalFrames; f++) {
         if (cancelled) { vEnc.close(); if (aEnc) aEnc.close(); throw '__CANCEL__'; }
         drawFrame(rCtx, w, h, fs, ayahs, imgs, f / fps);
-        if (f % 8 === 0) pCtx.drawImage($('recordCanvas'), 0, 0, pCtx.canvas.width, pCtx.canvas.height);
+        if (f % previewEvery === 0) pCtx.drawImage($('recordCanvas'), 0, 0, pCtx.canvas.width, pCtx.canvas.height);
         const vf = new VideoFrame($('recordCanvas'), { timestamp: Math.round(f * fi) });
         vEnc.encode(vf, { keyFrame: f % (fps * 2) === 0 }); vf.close();
-        if (f % 12 === 0) {
+        // Flush encoder periodically to prevent backpressure buildup
+        if (f % 30 === 29) { await vEnc.flush(); }
+        if (f % yieldEvery === 0) {
             const el = (performance.now() - t0) / 1000, left = totalFrames - f, spd = f > 0 ? f / el : fps;
             updProg(35 + (f / totalFrames) * 55, 'تصدير: إطار ' + f + '/' + totalFrames, left / spd);
             await yieldUI();
@@ -1103,11 +1125,13 @@ async function encodeFallback(rCtx, pCtx, w, h, fps, fs, ayahs, imgs, merged, sr
     rec.start(100); src.start(0);
 
     const t0 = performance.now();
+    const yieldEvery = isMobile ? 4 : 12;
+    const previewEvery = isMobile ? 16 : 8;
     for (let f = 0; f < totalFrames; f++) {
         if (cancelled) { rec.stop(); src.stop(); ac.close(); throw '__CANCEL__'; }
         drawFrame(rCtx, w, h, fs, ayahs, imgs, f / fps);
-        if (f % 8 === 0) pCtx.drawImage(recC, 0, 0, pCtx.canvas.width, pCtx.canvas.height);
-        if (f % 12 === 0) { const el = (performance.now() - t0) / 1000, left = totalFrames - f, spd = f > 0 ? f / el : fps; updProg(35 + (f / totalFrames) * 40, 'تسجيل: إطار ' + f + '/' + totalFrames, left / spd); }
+        if (f % previewEvery === 0) pCtx.drawImage(recC, 0, 0, pCtx.canvas.width, pCtx.canvas.height);
+        if (f % yieldEvery === 0) { const el = (performance.now() - t0) / 1000, left = totalFrames - f, spd = f > 0 ? f / el : fps; updProg(35 + (f / totalFrames) * 40, 'تسجيل: إطار ' + f + '/' + totalFrames, left / spd); }
         await new Promise(r => requestAnimationFrame(r));
     }
     src.stop(); rec.stop(); await done; ac.close();
